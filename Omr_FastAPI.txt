@@ -1,0 +1,227 @@
+from fastapi import FastAPI, UploadFile, File, Form
+from fastapi.responses import JSONResponse
+import cv2
+import numpy as np
+import tempfile
+from sklearn.cluster import KMeans
+
+app = FastAPI()
+
+# Example answer key for 30 questions
+ANSWER_KEY = {
+    1: ["B"], 2: ["D"], 3: ["A"], 4: ["C"], 5: ["E"],
+    6: ["B"], 7: ["A"], 8: ["D"], 9: ["C"], 10: ["B"],
+    11: ["A"], 12: ["C"], 13: ["D"], 14: ["B"], 15: ["E"],
+    16: ["A"], 17: ["B"], 18: ["C"], 19: ["D"], 20: ["E"],
+    21: ["A"], 22: ["B"], 23: ["C"], 24: ["D"], 25: ["E"],
+    26: ["B"], 27: ["C"], 28: ["A"], 29: ["D"], 30: ["E"]
+}
+
+# Tuning thresholds (adjust if needed)
+ABSOLUTE_FILL_THRESHOLD = 0.25  # min fill ratio considered as a real filled bubble
+ABSOLUTE_SELECTION_THRESHOLD = 0.20  # minimum ratio for an option to be eligible as selected
+RELATIVE_SELECTION_THRESHOLD = 0.6  # must be at least this fraction of the darkest bubble
+MIN_DIFF_BETWEEN_TOP_TWO = 0.10  # darkest must be this much greater than second darkest
+
+
+@app.post("/evaluate/")
+async def evaluate_omr(
+        file: UploadFile = File(...),
+        name: str = Form(...),
+        candidate_id: str = Form(...),
+        question_paper_set: str = Form(...)
+):
+    try:
+        # Save uploaded file temporarily
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(await file.read())
+            tmp_path = tmp.name
+
+        # Read image
+        image = cv2.imread(tmp_path)
+        if image is None:
+            return JSONResponse(content={"error": "Could not read uploaded image."}, status_code=400)
+
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        edged = cv2.Canny(blurred, 75, 200)
+
+        # Find contours (potential bubbles)
+        cnts, _ = cv2.findContours(edged.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        bubbles = []
+        for c in cnts:
+            (x, y, w, h) = cv2.boundingRect(c)
+            aspect_ratio = w / float(h) if h != 0 else 0
+            # tweak these size limits if your printed bubbles are bigger/smaller
+            if 20 <= w <= 50 and 20 <= h <= 50 and 0.7 <= aspect_ratio <= 1.3:
+                bubbles.append((x, y, w, h))
+
+        if len(bubbles) < 30 * 4:  # relaxed check but still ensures many bubbles found
+            return JSONResponse(
+                content={
+                    "error": f"Not enough bubbles detected ({len(bubbles)}). Adjust preprocessing or image quality."},
+                status_code=400
+            )
+
+        # Column detection: cluster by X (left, middle, right)
+        X_coords = np.array([[x + w / 2.0] for (x, _, w, _) in bubbles])
+        kmeans_cols = KMeans(n_clusters=3, random_state=0, n_init=10).fit(X_coords)
+        labels = kmeans_cols.labels_
+
+        cols = [[], [], []]
+        for bubble, label in zip(bubbles, labels):
+            cols[label].append(bubble)
+
+        # Ensure columns are ordered left-to-right by their cluster center
+        col_centers_x = [np.mean([b[0] + b[2] / 2 for b in col]) if col else 1e9 for col in cols]
+        order = np.argsort(col_centers_x)
+        cols = [cols[i] for i in order]
+
+        # Helper: process a column using Y-clustering into expected number of questions
+        def process_block(block_bubbles, start_q, expected_q):
+            answers = {}
+            # If block empty -> mark all Not Attempted
+            if not block_bubbles:
+                for q in range(start_q, start_q + expected_q):
+                    answers[q] = "Not Attempted"
+                return answers
+
+            arr = np.array(block_bubbles)  # shape (n,4)
+            # Use bubble vertical center for clustering into question rows
+            centers_y = np.array([[float(y) + float(h) / 2.0] for (x, y, w, h) in arr])
+
+            n_clusters = min(expected_q, len(arr))  # avoid asking KMeans more clusters than samples
+            clusters = []
+            try:
+                kmeans_y = KMeans(n_clusters=n_clusters, random_state=0, n_init=10).fit(centers_y)
+                labels_y = kmeans_y.labels_
+                for lbl in range(n_clusters):
+                    idxs = np.where(labels_y == lbl)[0]
+                    clusters.append(arr[idxs].tolist())
+            except Exception:
+                # fallback: just split by sorted y into expected_q groups
+                sorted_arr = arr[arr[:, 1].argsort()]
+                split = np.array_split(sorted_arr, expected_q)
+                clusters = [s.tolist() for s in split]
+
+            # Sort clusters top-to-bottom by mean center y
+            clusters = sorted(clusters, key=lambda grp: np.mean([b[1] + b[3] / 2.0 for b in grp]) if grp else 1e9)
+
+            # Pad clusters if fewer than expected_q (mark remaining as Not Attempted)
+            while len(clusters) < expected_q:
+                clusters.append([])
+
+            q_num = start_q
+            for grp in clusters[:expected_q]:
+                # If fewer than expected 5 bubbles for that question -> mark Not Attempted
+                if len(grp) < 5:
+                    answers[q_num] = "Not Attempted"
+                    q_num += 1
+                    continue
+
+                # Sort bubbles left-to-right and try to pick the 5 nearest (A-E)
+                grp_sorted = sorted(grp, key=lambda b: b[0])
+                # If there are more than 5 detected in the same row, pick the 5 with smallest x-dist spread
+                # (usually they should be exactly 5)
+                if len(grp_sorted) > 5:
+                    # pick the 5 that best represent left-to-right spread:
+                    # compute pairwise gaps and take a window of 5 with minimal total gap variance
+                    xs = [b[0] for b in grp_sorted]
+                    best_window = grp_sorted[:5]
+                    best_score = float("inf")
+                    for i in range(0, len(grp_sorted) - 4):
+                        window = grp_sorted[i:i + 5]
+                        xcoords = [w[0] for w in window]
+                        gaps = np.diff(xcoords)
+                        score = np.std(gaps)  # prefer windows with regular spacing
+                        if score < best_score:
+                            best_score = score
+                            best_window = window
+                    choices = best_window
+                else:
+                    choices = grp_sorted[:5]
+
+                # Compute fill ratios for each choice using adaptive threshold + morphology (helps pencil)
+                ratios = []
+                for (x, y, w, h) in choices:
+                    x, y, w, h = int(x), int(y), int(w), int(h)
+                    roi = gray[y:y + h, x:x + w]
+                    if roi.size == 0:
+                        ratios.append(0.0)
+                        continue
+
+                    # adaptive threshold tuned for pencil marks
+                    thresh = cv2.adaptiveThreshold(
+                        roi, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                        cv2.THRESH_BINARY_INV, 15, 4
+                    )
+                    kernel = np.ones((3, 3), np.uint8)
+                    thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+
+                    filled_pixels = cv2.countNonZero(thresh)
+                    ratio = filled_pixels / float(w * h)
+                    ratios.append(ratio)
+
+                max_ratio = max(ratios)
+                # If the darkest bubble is below absolute threshold -> Not Attempted (dot / half-empty / faint)
+                if max_ratio < ABSOLUTE_FILL_THRESHOLD:
+                    answers[q_num] = "Not Attempted"
+                    q_num += 1
+                    continue
+
+                # Check difference between top two to avoid ambiguous small/noisy marks
+                sorted_ratios = sorted(ratios, reverse=True)
+                second_max = sorted_ratios[1] if len(sorted_ratios) > 1 else 0.0
+                if (max_ratio - second_max) < MIN_DIFF_BETWEEN_TOP_TWO:
+                    answers[q_num] = "Not Attempted"
+                    q_num += 1
+                    continue
+
+                # Final selection: must be both relatively close to max AND above absolute selection min
+                options = ["A", "B", "C", "D", "E"]
+                selected = [
+                    opt for opt, r in zip(options, ratios)
+                    if (r >= max_ratio * RELATIVE_SELECTION_THRESHOLD and r >= ABSOLUTE_SELECTION_THRESHOLD)
+                ]
+
+                if not selected:
+                    answers[q_num] = "Not Attempted"
+                else:
+                    answers[q_num] = ",".join(selected)
+
+                q_num += 1
+
+            return answers
+
+        # Process columns with expected question counts
+        ans1 = process_block(cols[0], 1, 15)  # column 1: Q1-15
+        ans2 = process_block(cols[1], 16, 10)  # column 2: Q16-25 (10 questions)
+        ans3 = process_block(cols[2], 26, 5)  # column 3: Q26-30 (5 questions)
+
+        # Merge answers
+        student_answers = {**ans1, **ans2, **ans3}
+        # Ensure all 30 keys exist
+        for q in range(1, 31):
+            if q not in student_answers:
+                student_answers[q] = "Not Attempted"
+
+        # Evaluate marks (+4 for exact match)
+        obtained = 0
+        total = len(ANSWER_KEY) * 4
+        for q, correct in ANSWER_KEY.items():
+            ans = student_answers.get(q)
+            ans_list = ans.split(",") if ans != "Not Attempted" else []
+            if ans_list and set(ans_list) == set(correct):
+                obtained += 4
+
+        return JSONResponse(content={
+            "name": name,
+            "candidate_id": candidate_id,
+            "question_paper_set": question_paper_set,
+            "answers": student_answers,
+            "total_marks": total,
+            "obtained_marks": obtained
+        })
+
+    except Exception as e:
+        return JSONResponse(content={"error": str(e)}, status_code=500)
